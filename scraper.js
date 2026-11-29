@@ -73,9 +73,10 @@ function mergeTokens(htmlContent, liveChannelsData) {
 async function run() {
     const puppeteer = require('puppeteer');
     const browser = await puppeteer.launch({
-        headless: true,
+        headless: process.env.HEADLESS === 'false' ? false : true,   // HEADLESS=false shows the browser (for running on your own computer)
         args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-web-security'],
     });
+    try { console.log(`[env] ${await browser.version()} | ${process.platform} | headless=${process.env.HEADLESS === 'false' ? 'no' : 'yes'}`); } catch (e) {}
     const page = await browser.newPage();
     await page.setViewport({ width: 1440, height: 4000 });
     await page.setUserAgent(UA);
@@ -179,11 +180,11 @@ async function run() {
 
       let body = '';
 
-      try { body = (await resp.text()).replace(/\s+/g, ' ').slice(0, 300); } catch (e) {}
+      try { body = (await resp.text()).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 450); } catch (e) {}
 
       const h = resp.headers();
 
-      badResponses.push(`${st} ${resp.request().method()} ${maskUrl(u)} | server=${h['server'] || '-'} ct=${h['content-type'] || '-'} cf-ray=${h['cf-ray'] ? 'yes' : 'no'} body="${body}"`);
+      badResponses.push(`${st} ${resp.request().method()} ${maskUrl(u)} | server=${h['server'] || '-'} ct=${h['content-type'] || '-'} cf-ray=${h['cf-ray'] ? 'yes' : 'no'} x-cache=${h['x-cache'] || '-'} cf-pop=${h['x-amz-cf-pop'] || '-'} body="${body}"`);
 
     });
 
