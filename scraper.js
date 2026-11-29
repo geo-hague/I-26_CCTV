@@ -97,7 +97,7 @@ async function run() {
 
     page.on('request', (req) => {
         const u = req.url();
-        if (u.includes('GetSecureTokenUriBySourceId') || u.includes('.m3u8') || u.includes('stream') || u.includes('.services.ncdot.gov')) activity = true;
+        if (u.includes('GetSecureTokenUriBySourceId') || u.includes('GetVideoUrl') || u.includes('.m3u8') || u.includes('stream') || u.includes('.services.ncdot.gov')) activity = true;
         if (!STATIC_RE.test(u) && allReqs.length < 40) allReqs.push(req.method() + ' ' + u.split('?')[0]);
 
         // ANY playlist (index.m3u8, manifest.m3u8, xflow.m3u8, ...). Each URL carries its own
@@ -133,6 +133,60 @@ async function run() {
 
     });
 
+    // ---- extra diagnostics: what did the page's own requests/responses do after the click? ----
+
+    let badResponses = [];   // non-static responses with status >= 400 since the click
+
+    let getVideoReqs = [];   // the page's GetVideoUrl calls (query values masked, header NAMES only)
+
+    const maskUrl = (u) => {
+
+      try {
+
+        const x = new URL(u);
+
+        for (const [k, v] of [...x.searchParams]) {
+
+          if (/token|verif|key|auth|sig/i.test(k)) x.searchParams.set(k, '***');
+
+          else if (v.length > 40) x.searchParams.set(k, v.slice(0, 40) + '...');
+
+        }
+
+        return x.toString();
+
+      } catch (e) { return String(u).slice(0, 200); }
+
+    };
+
+    page.on('request', (req) => {
+
+      const u = req.url();
+
+      if (/GetVideoUrl/i.test(u) && getVideoReqs.length < 3) {
+
+        getVideoReqs.push(`${req.method()} ${maskUrl(u)} headers=[${Object.keys(req.headers()).join(',')}]`);
+
+      }
+
+    });
+
+    page.on('response', async (resp) => {
+
+      const st = resp.status(), u = resp.url();
+
+      if (st < 400 || STATIC_RE.test(u) || badResponses.length >= 5) return;
+
+      let body = '';
+
+      try { body = (await resp.text()).replace(/\s+/g, ' ').slice(0, 300); } catch (e) {}
+
+      const h = resp.headers();
+
+      badResponses.push(`${st} ${resp.request().method()} ${maskUrl(u)} | server=${h['server'] || '-'} ct=${h['content-type'] || '-'} cf-ray=${h['cf-ray'] ? 'yes' : 'no'} body="${body}"`);
+
+    });
+
     let suspended = null, baselineNotice = null, noticeLogs = 0;
     console.log('Opening camera database list (length=50)...');
     await page.goto(TARGET_URL, { waitUntil: 'networkidle2', timeout: 90000 });
@@ -154,7 +208,7 @@ async function run() {
         for (let attempt = 0; attempt < MAX_ATTEMPTS && !got && hasButton && !suspended; attempt++) {
             await page.keyboard.press('Escape');   // clean slate: no leftover modal in the way
             await sleep(250);
-            activity = false; clickToken = null; seenTokens = new Set(); allReqs = [];
+            activity = false; clickToken = null; seenTokens = new Set(); allReqs = []; badResponses = []; getVideoReqs = [];
 
             let info = null;
             if (attempt === 0) {
@@ -169,7 +223,7 @@ async function run() {
             // Wait for THIS camera's playlist (the one carrying the token this click minted).
             const t0 = Date.now();
             while (Date.now() - t0 < MAX_WAIT_MS) {
-                if (clickToken && seenTokens.has(clickToken)) { got = true; break; }
+                if ((clickToken && seenTokens.has(clickToken)) || (!clickToken && seenTokens.size)) { got = true; break; }   // no mint call => any tokenised playlist (video is blocked) is this camera's
                 if (!activity && Date.now() - t0 > DEAD_ROW_MS) break;   // nothing happened at all
                 await sleep(150);
             }
@@ -185,6 +239,8 @@ async function run() {
                 console.log(`  [diag] row: ${rowHtml}`);
                 console.log(`  [diag] requests after click: ${allReqs.slice(0, 15).join(' | ') || '(none)'}`);
                 console.log(`  [diag] page errors: ${consoleErrs.join(' | ') || '(none)'}`);
+                console.log(`  [diag] GetVideoUrl requests: ${getVideoReqs.join(' | ') || '(none)'}`);
+                console.log(`  [diag] failed responses: ${badResponses.join(' || ') || '(none)'}`);
             }
 
             if (!got) {
