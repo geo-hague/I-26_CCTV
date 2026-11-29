@@ -30,9 +30,20 @@ function showVideoInPage(rowIndex, mode) {
     }
     const fire = (t) => target.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
     fire('mousedown'); fire('mouseup'); fire('click');
-    fire('mousedown'); fire('mouseup'); fire('click');
     return { tag: target.tagName, cls: String(target.className || '').slice(0, 60) };
 }
+
+// Runs INSIDE the page. Returns the text of any visible dialog/alert/toast (e.g. a "too many
+// streams — suspended for 1 hour" message), or null. It deliberately ignores the page body:
+// the camera page prints the 8-stream / 1-hour-suspension warning as static text.
+function noticeInPage() {
+    const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    const sel = '.modal.show, .modal.in, [role="dialog"], [role="alertdialog"], [role="alert"], .alert, .toast, .noty_bar, .swal2-popup, .bootbox';
+    const txt = [...document.querySelectorAll(sel)].filter(vis)
+        .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' | ');
+    return txt ? txt.slice(0, 300) : null;
+}
+async function readNotice(page) { return page.evaluate(noticeInPage); }
 
 // Writes captured tokens/hosts into the tokenConfig + cameraChannels blocks of index.html.
 function mergeTokens(htmlContent, liveChannelsData) {
@@ -68,6 +79,14 @@ async function run() {
     const page = await browser.newPage();
     await page.setViewport({ width: 1440, height: 4000 });
     await page.setUserAgent(UA);
+    // The site limits how many video streams one viewer may have open (8; exceeding it suspends
+    // ALL video for an hour). We only need each playlist's URL — it carries the chan + token —
+    // so block the actual video traffic. No stream is ever really opened.
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+        if (/\.(m3u8|mp4|ts|m4s|aac)(\?|$)/i.test(req.url())) return req.abort().catch(() => {});
+        req.continue().catch(() => {});
+    });
 
     let liveChannelsData = {};
     let activity = false;       // did the current click make the page do anything at all?
@@ -80,6 +99,24 @@ async function run() {
         const u = req.url();
         if (u.includes('GetSecureTokenUriBySourceId') || u.includes('.m3u8') || u.includes('stream') || u.includes('.services.ncdot.gov')) activity = true;
         if (!STATIC_RE.test(u) && allReqs.length < 40) allReqs.push(req.method() + ' ' + u.split('?')[0]);
+
+        // ANY playlist (index.m3u8, manifest.m3u8, xflow.m3u8, ...). Each URL carries its own
+        // chan + token, so recording by its own chan is always consistent.
+        if (u.includes('.m3u8')) {
+            const chanMatch = u.match(/(chan-[0-9a-zA-Z_]+)/i);
+            if (chanMatch) {
+                try {
+                    const parsedUrl = new URL(u);
+                    const tokenVal = parsedUrl.searchParams.get('token') || '';
+                    if (tokenVal) {   // a tokenless URL must never blank out a real token
+                        const detectedChan = chanMatch[1].toLowerCase();
+                        liveChannelsData[detectedChan] = { host: parsedUrl.hostname.split('.')[0], token: tokenVal };
+                        seenTokens.add(tokenVal);
+                        console.log(`[Captured] ${detectedChan}`);
+                    }
+                } catch (e) {}
+            }
+        }
     });
     page.on('pageerror', (e) => { if (consoleErrs.length < 5) consoleErrs.push('pageerror: ' + String(e.message).slice(0, 160)); });
     page.on('console', (m) => { if (m.type() === 'error' && consoleErrs.length < 5) consoleErrs.push('console: ' + m.text().slice(0, 160)); });
@@ -94,30 +131,15 @@ async function run() {
             try { const m = (await response.text()).match(/token=([0-9a-fA-F]+)/); if (m) clickToken = m[1]; } catch (e) {}
         }
 
-        // ANY playlist (index.m3u8, manifest.m3u8, xflow.m3u8, ...) that loaded OK.
-        // Each URL carries its own chan + token, so recording by its own chan is always consistent.
-        if (url.includes('.m3u8') && response.ok()) {
-            const chanMatch = url.match(/(chan-[0-9a-zA-Z_]+)/i);
-            if (chanMatch) {
-                const detectedChan = chanMatch[1].toLowerCase();
-                try {
-                    const parsedUrl = new URL(url);
-                    const hostPrefix = parsedUrl.hostname.split('.')[0];
-                    const tokenVal = parsedUrl.searchParams.get('token') || '';
-                    if (!tokenVal) return;   // tokenless URL — don't let it blank out a real token
-                    liveChannelsData[detectedChan] = { host: hostPrefix, token: tokenVal };
-                    seenTokens.add(tokenVal);
-                    console.log(`[Captured] ${detectedChan}`);
-                } catch (e) {}
-            }
-        }
     });
 
+    let suspended = null, baselineNotice = null, noticeLogs = 0;
     console.log('Opening camera database list (length=50)...');
     await page.goto(TARGET_URL, { waitUntil: 'networkidle2', timeout: 90000 });
     await sleep(6000);
     await page.keyboard.press('Escape');
 
+    baselineNotice = await readNotice(page);
     console.log('Processing video rows...');
 
     const totalRows = await page.evaluate(() => document.querySelectorAll('table tbody tr').length);
@@ -126,9 +148,10 @@ async function run() {
     let videoRows = 0, capturedRows = 0;
 
     for (let i = 0; i < totalRows; i++) {
+        if (suspended) break;   // site suspended video — stop clicking, don't prolong it
         let got = false, hasButton = true;
 
-        for (let attempt = 0; attempt < MAX_ATTEMPTS && !got && hasButton; attempt++) {
+        for (let attempt = 0; attempt < MAX_ATTEMPTS && !got && hasButton && !suspended; attempt++) {
             await page.keyboard.press('Escape');   // clean slate: no leftover modal in the way
             await sleep(250);
             activity = false; clickToken = null; seenTokens = new Set(); allReqs = [];
@@ -139,7 +162,7 @@ async function run() {
             } else {
                 // Trusted mouse click, twice — works even if the site ignores simulated clicks.
                 const pos = await page.evaluate(showVideoInPage, i, 'locate');
-                if (pos) { info = pos; await page.mouse.click(pos.x, pos.y); await sleep(120); await page.mouse.click(pos.x, pos.y); }
+                if (pos) { info = pos; await page.mouse.click(pos.x, pos.y); }
             }
             if (!info) { hasButton = false; break; }   // no "Show Video" on this row — skip it
 
@@ -164,6 +187,14 @@ async function run() {
                 console.log(`  [diag] page errors: ${consoleErrs.join(' | ') || '(none)'}`);
             }
 
+            if (!got) {
+                const notice = await readNotice(page);
+                if (notice && notice !== baselineNotice) {
+                    if (/suspend/i.test(notice)) { suspended = notice; console.log(`  [SUSPENDED] ${notice}`); }
+                    else if (noticeLogs++ < 5) console.log(`  [notice] ${notice}`);
+                }
+            }
+
             // Close the player modal immediately to reset network channels
             await page.evaluate(() => {
                 const closeElements = [...document.querySelectorAll('button, a, span, .close, [data-dismiss="modal"]')];
@@ -174,7 +205,7 @@ async function run() {
                 if (closeBtn) closeBtn.click();
             });
             await page.keyboard.press('Escape');
-            await sleep(got ? 500 : 800);   // settlement padding before the next click
+            await sleep(got ? 1500 : 2000);   // settlement padding before the next click
         }
 
         if (hasButton) { videoRows++; if (got) capturedRows++; }
@@ -182,6 +213,7 @@ async function run() {
 
     console.log(`Rows with a Show Video button: ${videoRows}, camera stream captured for: ${capturedRows}`);
 
+    if (suspended) console.log('STOPPED EARLY - the site suspended video viewing: ' + suspended + ' (wait about an hour before re-running)');
     await sleep(4000);
     await browser.close();
 
@@ -208,4 +240,4 @@ async function run() {
 if (require.main === module) {
     run().catch(err => { console.error('⛔ Critical script exception:', err); process.exit(1); });
 }
-module.exports = { mergeTokens, showVideoInPage };
+module.exports = { mergeTokens, showVideoInPage, noticeInPage };
