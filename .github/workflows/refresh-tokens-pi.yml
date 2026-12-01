@@ -1,0 +1,62 @@
+name: Scheduled Token Refresh (Raspberry Pi)
+
+# Runs on YOUR Raspberry Pi (a self-hosted runner), so the scraper reaches DriveNC from your
+# home internet instead of a GitHub data-center address.
+# Only schedule + manual triggers on purpose: NEVER add a pull_request trigger here, or
+# anyone who forks the repo could run code on your Pi.
+
+on:
+  schedule:
+    - cron: '11 12,13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: self-hosted
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # Installs Node for this job, so nothing has to be installed on the Pi by hand.
+      # (If this step ever fails on your Pi, install Node 20+ manually and delete this step.)
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Puppeteer's own Chrome download doesn't exist for Raspberry Pi (ARM), so use the
+      # Chromium installed on the Pi (sudo apt install chromium).
+      - name: Use the Pi's own Chromium
+        run: |
+          CHROME="$(command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME" ]; then
+            echo "::error::Chromium not found on the Pi. Run: sudo apt install -y chromium"
+            exit 1
+          fi
+          echo "PUPPETEER_EXECUTABLE_PATH=$CHROME" >> "$GITHUB_ENV"
+          echo "PUPPETEER_SKIP_DOWNLOAD=true" >> "$GITHUB_ENV"
+          echo "node: $(node -v)"
+          "$CHROME" --version
+
+      - name: Install Dependencies
+        run: npm install puppeteer
+
+      - name: Fetch Fresh Tokens and Update docs/index.html
+        run: node scraper.js
+
+      - name: Commit and Push Updates
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/index.html
+          if git diff --staged --quiet; then
+            echo "No token modifications detected. Workspace clear."
+            exit 0
+          fi
+          git commit -m "Automated Token Update [skip ci]"
+          git pull --rebase origin main
+          git push
