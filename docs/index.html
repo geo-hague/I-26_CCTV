@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
     <title>I-26 CCTV</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.8/hls.min.js"></script>
     <style>
@@ -161,7 +162,7 @@
         ];
 
         const cameraSources = cameraChannels.map(cam =>
-            `https://i26cctv.m-c-hunt429.workers.dev/${cam.host}/${cam.chan}/xflow.m3u8?token=${tokenConfig[cam.chan]}`
+            `https://${cam.host}.services.ncdot.gov:8887/${cam.chan}/xflow.m3u8?token=${tokenConfig[cam.chan]}`
         );
 
         const isMobile = window.innerWidth < 768;
@@ -177,7 +178,7 @@
         function destroyCurrentStreams() {
             activeHlsInstances.forEach(hls => { hls.detachMedia(); hls.destroy(); });
             activeHlsInstances = [];
-            gridEl.querySelectorAll('video').forEach(v => { v.pause(); v.src = ""; v.load(); });
+            gridEl.querySelectorAll('video').forEach(v => { v.pause(); v.removeAttribute('src'); v.load(); });
             gridEl.innerHTML = '';
         }
 
@@ -201,7 +202,14 @@
                 wrapper.appendChild(video);
                 gridEl.appendChild(wrapper);
 
-                if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+                // Native HLS first: a plain <video src> load sends no Origin header,
+                // which is what the NCDOT servers accept. hls.js (CORS requests) is the fallback.
+                if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                    video.src = source;
+                    video.addEventListener('loadedmetadata', () => {
+                        video.play().catch(err => console.log("Autoplay blocked:", err));
+                    });
+                } else if (typeof Hls !== 'undefined' && Hls.isSupported()) {
                     const hls = new Hls({ maxBufferLength: 6, lowLatencyMode: true });
                     hls.loadSource(source);
                     hls.attachMedia(video);
@@ -209,11 +217,6 @@
                         video.play().catch(err => console.log("Autoplay blocked:", err));
                     });
                     activeHlsInstances.push(hls);
-                } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                    video.src = source;
-                    video.addEventListener('loadedmetadata', () => {
-                        video.play().catch(err => console.log("Autoplay blocked:", err));
-                    });
                 }
             });
             updateNavButtons();
