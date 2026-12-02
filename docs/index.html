@@ -161,7 +161,7 @@
         ];
 
         const cameraSources = cameraChannels.map(cam =>
-            `https://i26cctv.m-c-hunt429.workers.dev/${cam.host}.services.ncdot.gov:8887/${cam.chan}/xflow.m3u8?token=${tokenConfig[cam.chan]}`
+            `https://i26cctv.m-c-hunt429.workers.dev/${cam.host}/${cam.chan}/xflow.m3u8?token=${tokenConfig[cam.chan]}`
         );
 
         const isMobile = window.innerWidth < 768;
